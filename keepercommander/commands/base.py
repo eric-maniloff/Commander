@@ -707,12 +707,47 @@ def normalize_output_param(args: str) -> str:
     return args
 
 
+_LEADING_DASH_UID_RE = re.compile(r'^-[A-Za-z0-9_-]{21}$')
+
+
 def tokenize_command_args(args, envvars=None):
     """Tokenize command arguments using the same transforms as Command.execute_args."""
     args = '' if args is None else args
     if envvars is not None:
         args = expand_cmd_args(args, envvars)
     return shlex.split(normalize_output_param(args))
+
+
+def normalize_leading_dash_option_values(parser, tokens):
+    """Bind leading-dash Keeper UIDs to their preceding value-taking option with '='.
+
+    Keeper's 22-character base64url UIDs occasionally start with '-' (~1 in 64).
+    Python's argparse interprets space-separated '-g -g3DBy...' as two flags and
+    raises 'expected one argument'. Rewriting the pair to '-g=-g3DBy...' lets
+    argparse treat the UID as the option's value without affecting real flags or
+    tokens after '--'.
+    """
+    option_actions = getattr(parser, '_option_string_actions', None) or {}
+    if not option_actions:
+        return tokens
+    normalized = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        token = tokens[i]
+        if token == '--':
+            normalized.extend(tokens[i:])
+            break
+        action = option_actions.get(token)
+        if action is not None and action.nargs in (None, 1, '?') and i + 1 < n:
+            next_token = tokens[i + 1]
+            if next_token not in option_actions and _LEADING_DASH_UID_RE.match(next_token):
+                normalized.append(f'{token}={next_token}')
+                i += 2
+                continue
+        normalized.append(token)
+        i += 1
+    return normalized
 
 
 def as_boolean(value, default=None):  # type: (Any, Optional[bool]) -> bool
@@ -774,7 +809,9 @@ class Command(CliCommand):
                 alias_cmd = d.get('command')
                 if alias_cmd and alias_cmd != parser.prog and alias_cmd != parser.prog.split()[0]:
                     parser.prog = alias_cmd
-                command_tokens = tokenize_command_args(args, envvars)
+                command_tokens = normalize_leading_dash_option_values(
+                    parser, tokenize_command_args(args, envvars)
+                )
                 if self.support_extra_parameters():
                     opts, extra_args = parser.parse_known_args(command_tokens)
                     if extra_args:
